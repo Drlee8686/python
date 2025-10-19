@@ -1,0 +1,865 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+from scipy.interpolate import griddata
+import matplotlib.patches as patches
+from matplotlib.patches import Circle, Ellipse
+import os
+
+# 雷达性能参数
+RADAR_SPECS = {
+    'A': {
+        'max_range': 40000,  # 最大探测距离 40km
+        'optimal_range': 12000,  # 最优探测距离 12km
+        'max_elevation': 45,  # 最大俯仰角
+        'min_elevation': -5,  # 最小俯仰角
+        'min_occlusion_angle': 1,  # 最低遮挡仰角
+        'scan_period': 10,  # 扫描周期
+        'min_detection_prob': 0.5,  # 最小探测概率
+        'max_detection_prob': 0.9,  # 最大探测概率
+        'antenna_height': 5  # 天线中心高度
+    },
+    'B': {
+        'max_range': 35000,  # 最大探测距离 35km
+        'optimal_range': 10000,  # 最优探测距离 10km
+        'max_elevation': 55,  # 最大俯仰角
+        'min_elevation': -5,  # 最小俯仰角
+        'min_occlusion_angle': 1,  # 最低遮挡仰角
+        'scan_period': 10,  # 扫描周期
+        'min_detection_prob': 0.5,  # 最小探测概率
+        'max_detection_prob': 0.9,  # 最大探测概率
+        'antenna_height': 3  # 天线中心高度
+    }
+}
+
+def read_radar_data(file_path):
+    """读取雷达坐标数据"""
+    try:
+        # 直接读取雷达数据，假设前3列分别是名称、X坐标、Y坐标
+        radar_df = pd.read_excel(file_path, sheet_name='Sheet1', header=None)
+        
+        # 跳过可能的表头行，直接从数据开始
+        start_row = 0
+        for i in range(min(3, len(radar_df))):
+            row_vals = radar_df.iloc[i].values
+            # 如果这一行包含"雷达"或"编号"等关键词，则认为是表头
+            if any(isinstance(val, str) and any(keyword in val for keyword in ['雷达', '编号', '坐标']) for val in row_vals if pd.notna(val)):
+                start_row = i + 1
+                break
+        
+        print(f"从第{start_row+1}行开始读取雷达数据")
+        
+        # 提取雷达坐标
+        radar_data = []
+        for i in range(start_row, len(radar_df)):
+            row = radar_df.iloc[i]
+            if pd.notna(row[0]) and str(row[0]).strip() != '':
+                try:
+                    radar_name = str(row[0]).strip()
+                    x_val = float(row[1]) if pd.notna(row[1]) else 0.0
+                    y_val = float(row[2]) if pd.notna(row[2]) else 0.0
+                    
+                    if x_val != 0.0 or y_val != 0.0:
+                        # 假设所有雷达都是A型
+                        radar_type = 'A'
+                        radar_data.append({
+                            'name': radar_name,
+                            'x': x_val,
+                            'y': y_val,
+                            'type': radar_type
+                        })
+                except (ValueError, TypeError):
+                    continue
+        
+        # 如果没有找到雷达数据，使用默认值
+        if not radar_data:
+            print("使用默认雷达坐标")
+            radar_data = [
+                {'name': 'RA-1', 'x': 13300, 'y': 15425, 'type': 'A'},
+                {'name': 'RA-2', 'x': 38875, 'y': 25175, 'type': 'A'},
+                {'name': 'RA-3', 'x': 79600, 'y': 13175, 'type': 'A'},
+                {'name': 'RA-4', 'x': 100325, 'y': 24450, 'type': 'A'}
+            ]
+        
+        print(f"成功读取 {len(radar_data)} 个雷达坐标")
+        for radar in radar_data:
+            print(f"  {radar['name']}: X={radar['x']}, Y={radar['y']}, 类型={radar['type']}")
+            
+        return radar_data
+    except Exception as e:
+        print(f"读取雷达数据时出错: {e}")
+        # 使用默认雷达坐标
+        print("使用默认雷达坐标")
+        return [
+            {'name': 'RA-1', 'x': 13300, 'y': 15425, 'type': 'A'},
+            {'name': 'RA-2', 'x': 38875, 'y': 25175, 'type': 'A'},
+            {'name': 'RA-3', 'x': 79600, 'y': 13175, 'type': 'A'},
+            {'name': 'RA-4', 'x': 100325, 'y': 24450, 'type': 'A'}
+        ]
+
+def read_drone_path(file_path, downsample_factor=10):
+    """读取无人机航路数据"""
+    try:
+        drone_df = pd.read_excel(file_path, sheet_name='附件1-蓝方给定航路')
+        print(f"原始无人机航路点数量: {len(drone_df)}")
+        
+        # 降采样以减少数据量
+        if downsample_factor > 1:
+            drone_df = drone_df.iloc[::downsample_factor]
+            print(f"降采样后无人机航路点数量: {len(drone_df)}")
+        
+        # 提取无人机航路点
+        drone_path = {
+            'x': drone_df['X(m)'].values,
+            'y': drone_df['Y(m)'].values,
+            'z': drone_df['Z(m)'].values,
+            'vx': drone_df['Vx(m/s)'].values,
+            'vy': drone_df['Vy(m/s)'].values,
+            'vz': drone_df['Vz(m/s)'].values,
+            't': drone_df['t(s)'].values
+        }
+        
+        return drone_path
+    except Exception as e:
+        print(f"读取无人机数据时出错: {e}")
+        return None
+
+def read_terrain_grid_data(file_path, downsample_factor=20):
+    """读取网格形式的地形数据 - 使用降采样减少数据量"""
+    try:
+        # 读取地形CSV文件
+        print("正在读取地形数据...")
+        terrain_df = pd.read_csv(file_path, header=None)
+        print(f"原始地形数据形状: {terrain_df.shape}")
+        
+        # 降采样以减少数据量
+        if downsample_factor > 1:
+            terrain_df = terrain_df.iloc[::downsample_factor, ::downsample_factor]
+            print(f"降采样后地形数据形状: {terrain_df.shape}")
+        
+        grid_spacing = 25 * downsample_factor  # 调整间距以反映降采样
+        
+        num_rows, num_cols = terrain_df.shape
+        
+        # 创建X和Y坐标网格
+        x_grid = np.array([grid_spacing * j for j in range(num_cols)])
+        y_grid = np.array([grid_spacing * i for i in range(num_rows)])
+        
+        # 创建网格点
+        X, Y = np.meshgrid(x_grid, y_grid)
+        
+        # Z值为地形数据
+        Z = terrain_df.values
+        
+        # 将网格数据展平为散点数据，便于后续处理
+        x_flat = X.flatten()
+        y_flat = Y.flatten()
+        z_flat = Z.flatten()
+        
+        print(f"地形网格范围: X({x_grid.min()}-{x_grid.max()}), Y({y_grid.min()}-{y_grid.max()})")
+        print(f"高程范围: {Z.min():.1f} - {Z.max():.1f} m")
+        
+        return X, Y, Z, x_flat, y_flat, z_flat, grid_spacing
+    except Exception as e:
+        print(f"读取地形数据时出错: {e}")
+        return None, None, None, None, None, None, None
+
+def calculate_radar_elevation(radar_data, x_terrain, y_terrain, z_terrain):
+    """计算雷达位置的海拔高度"""
+    print("计算雷达位置海拔高度...")
+    for radar in radar_data:
+        # 使用双线性插值计算雷达位置的地形高度
+        radar_z = griddata((x_terrain, y_terrain), z_terrain, 
+                          (radar['x'], radar['y']), method='linear')
+        radar['z'] = radar_z
+        radar_spec = RADAR_SPECS[radar['type']]
+        print(f"  {radar['name']}: 位置({radar['x']:.0f}, {radar['y']:.0f}), 海拔{radar_z:.1f}m, 类型{radar['type']}")
+
+def create_simple_3d_terrain(X, Y, Z, radar_data, drone_path, output_path=None):
+    """创建简化的3D地形图 - 包含雷达位置和无人机航路"""
+    print("正在生成3D地形图...")
+    
+    # 创建图形
+    fig = plt.figure(figsize=(14, 10))
+    ax = fig.add_subplot(111, projection='3d')
+    
+    # 使用较少的网格线绘制表面
+    # 计算合适的步长以减少绘制点数
+    stride_x = max(1, X.shape[0] // 50)
+    stride_y = max(1, X.shape[1] // 50)
+    
+    # 绘制3D地形表面
+    surf = ax.plot_surface(X, Y, Z, 
+                          cmap='terrain', 
+                          alpha=0.8,
+                          linewidth=0, 
+                          antialiased=False,
+                          rstride=stride_x, 
+                          cstride=stride_y)
+    
+    # 标记雷达位置
+    for radar in radar_data:
+        radar_spec = RADAR_SPECS[radar['type']]
+        ax.scatter(radar['x'], radar['y'], radar['z'] + radar_spec['antenna_height'], 
+                  color='red', s=100, marker='^', edgecolors='black', label=f"{radar['name']}({radar['type']}型)")
+        ax.text(radar['x'], radar['y'], radar['z'] + 100, 
+               f"{radar['name']}({radar['type']}型)", color='red', fontsize=10, fontweight='bold')
+    
+    # 绘制无人机航路
+    if drone_path is not None:
+        # 绘制航路
+        ax.plot(drone_path['x'], drone_path['y'], drone_path['z'], 
+                'b-', linewidth=2, label='无人机航路', alpha=0.8)
+        
+        # 标记起点和终点
+        ax.scatter(drone_path['x'][0], drone_path['y'][0], drone_path['z'][0], 
+                  color='green', s=100, marker='o', label='起点', edgecolors='black')
+        ax.scatter(drone_path['x'][-1], drone_path['y'][-1], drone_path['z'][-1], 
+                  color='orange', s=100, marker='s', label='终点', edgecolors='black')
+        
+        # 添加起点和终点标签
+        ax.text(drone_path['x'][0], drone_path['y'][0], drone_path['z'][0] + 100, 
+               '起点', color='green', fontsize=10, fontweight='bold')
+        ax.text(drone_path['x'][-1], drone_path['y'][-1], drone_path['z'][-1] + 100, 
+               '终点', color='orange', fontsize=10, fontweight='bold')
+    
+    # 添加颜色条
+    fig.colorbar(surf, ax=ax, shrink=0.5, aspect=20, label='高程 (m)')
+    
+    # 设置标签和标题
+    ax.set_xlabel('X坐标 (m)')
+    ax.set_ylabel('Y坐标 (m)')
+    ax.set_zlabel('高程 (m)')
+    ax.set_title('3D地形图与雷达部署及无人机航路')
+    
+    # 添加图例
+    ax.legend(loc='upper left')
+    
+    # 调整视角
+    ax.view_init(elev=30, azim=45)
+    
+    # 保存图像
+    if output_path:
+        plt.savefig(output_path, dpi=150, bbox_inches='tight')
+        print(f"3D地形图已保存到: {output_path}")
+    
+    plt.tight_layout()
+    plt.show()
+    
+    return fig
+
+def create_2d_contour_map(X, Y, Z, radar_data, drone_path, output_path=None):
+    """创建2D等高线地形图 - 包含雷达位置和无人机航路及探测范围"""
+    print("正在生成2D等高线图...")
+    
+    # 创建图形
+    fig, ax = plt.subplots(figsize=(12, 9))
+    
+    # 创建等高线图 - 减少等高线数量以提高性能
+    contour_levels = 15
+    contour = ax.contourf(X, Y, Z, levels=contour_levels, cmap='terrain')
+    
+    # 添加等高线
+    contour_lines = ax.contour(X, Y, Z, levels=contour_levels, 
+                              colors='black', linewidths=0.5, alpha=0.5)
+    
+    # 添加等高线标签
+    ax.clabel(contour_lines, inline=True, fontsize=8, fmt='%1.0f')
+    
+    # 标记雷达位置和探测范围
+    for radar in radar_data:
+        radar_spec = RADAR_SPECS[radar['type']]
+        
+        # 绘制最大探测范围
+        max_range_circle = plt.Circle((radar['x'], radar['y']), radar_spec['max_range'], 
+                                     color='red', fill=False, linestyle='--', linewidth=2, 
+                                     alpha=0.7, label=f"{radar['name']}最大探测范围")
+        ax.add_patch(max_range_circle)
+        
+        # 绘制最优探测范围
+        optimal_range_circle = plt.Circle((radar['x'], radar['y']), radar_spec['optimal_range'], 
+                                         color='red', fill=False, linestyle='-', linewidth=2, 
+                                         alpha=0.9, label=f"{radar['name']}最优探测范围")
+        ax.add_patch(optimal_range_circle)
+        
+        # 标记雷达位置
+        ax.scatter(radar['x'], radar['y'], color='red', s=100, marker='^', edgecolors='black')
+        ax.text(radar['x'], radar['y'], f"{radar['name']}({radar['type']}型)", 
+               color='red', fontsize=10, fontweight='bold',
+               bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.7))
+    
+    # 绘制无人机航路
+    if drone_path is not None:
+        # 绘制航路
+        ax.plot(drone_path['x'], drone_path['y'], 'b-', linewidth=2, label='无人机航路')
+        
+        # 标记起点和终点
+        ax.scatter(drone_path['x'][0], drone_path['y'][0], color='green', s=80, marker='o', label='起点', edgecolors='black')
+        ax.scatter(drone_path['x'][-1], drone_path['y'][-1], color='orange', s=80, marker='s', label='终点', edgecolors='black')
+        
+        # 添加起点和终点标签
+        ax.text(drone_path['x'][0], drone_path['y'][0], '起点', 
+               color='green', fontsize=9, fontweight='bold',
+               bbox=dict(boxstyle="round,pad=0.2", facecolor="white", alpha=0.7))
+        ax.text(drone_path['x'][-1], drone_path['y'][-1], '终点', 
+               color='orange', fontsize=9, fontweight='bold',
+               bbox=dict(boxstyle="round,pad=0.2", facecolor="white", alpha=0.7))
+    
+    # 添加颜色条
+    cbar = plt.colorbar(contour, ax=ax, label='高程 (m)')
+    
+    # 设置标签和标题
+    ax.set_xlabel('X坐标 (m)')
+    ax.set_ylabel('Y坐标 (m)')
+    ax.set_title('2D等高线地形图与雷达部署及无人机航路')
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    
+    # 设置坐标轴范围，确保显示完整的探测范围
+    all_x = [radar['x'] for radar in radar_data]
+    all_y = [radar['y'] for radar in radar_data]
+    max_range = max([RADAR_SPECS[radar['type']]['max_range'] for radar in radar_data])
+    
+    x_min = min(all_x) - max_range * 1.1
+    x_max = max(all_x) + max_range * 1.1
+    y_min = min(all_y) - max_range * 1.1
+    y_max = max(all_y) + max_range * 1.1
+    
+    ax.set_xlim(x_min, x_max)
+    ax.set_ylim(y_min, y_max)
+    
+    # 保存图像
+    if output_path:
+        plt.savefig(output_path, dpi=150, bbox_inches='tight')
+        print(f"2D等高线图已保存到: {output_path}")
+    
+    plt.tight_layout()
+    plt.show()
+    
+    return fig
+
+def create_terrain_profile(X, Y, Z, radar_data, drone_path, output_path=None):
+    """创建地形剖面图 - 包含雷达位置和无人机航路"""
+    print("正在生成地形剖面图...")
+    
+    # 创建图形
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+    
+    # 1. X方向剖面 - 取中间行
+    mid_y = Y.shape[0] // 2
+    x_profile = X[mid_y, :]
+    z_x_profile = Z[mid_y, :]
+    
+    ax1.plot(x_profile, z_x_profile, 'b-', linewidth=2)
+    ax1.fill_between(x_profile, z_x_profile.min(), z_x_profile, alpha=0.3, color='blue')
+    
+    # 标记X方向剖面线上的雷达
+    for radar in radar_data:
+        # 如果雷达在剖面线附近（Y坐标相近），则标记
+        if abs(radar['y'] - Y[mid_y, 0]) < 500:  # 500米范围内的雷达
+            ax1.axvline(x=radar['x'], color='red', linestyle='--', alpha=0.7)
+            ax1.scatter(radar['x'], radar['z'], color='red', s=80, marker='^', edgecolors='black')
+            ax1.text(radar['x'], radar['z'] + 50, f"{radar['name']}({radar['type']}型)", 
+                    color='red', fontsize=9, fontweight='bold')
+    
+    # 标记X方向剖面线上的无人机航路点
+    if drone_path is not None:
+        # 找到在剖面线附近的无人机航路点
+        mask_x = np.abs(drone_path['y'] - Y[mid_y, 0]) < 500
+        if np.any(mask_x):
+            ax1.scatter(drone_path['x'][mask_x], drone_path['z'][mask_x], 
+                       color='blue', s=30, alpha=0.7, label='无人机航路点')
+    
+    ax1.set_xlabel('X坐标 (m)')
+    ax1.set_ylabel('高程 (m)')
+    ax1.set_title(f'X方向地形剖面 (Y={Y[mid_y,0]:.0f}m)')
+    ax1.grid(True, alpha=0.3)
+    ax1.legend()
+    
+    # 2. Y方向剖面 - 取中间列
+    mid_x = X.shape[1] // 2
+    y_profile = Y[:, mid_x]
+    z_y_profile = Z[:, mid_x]
+    
+    ax2.plot(y_profile, z_y_profile, 'r-', linewidth=2)
+    ax2.fill_between(y_profile, z_y_profile.min(), z_y_profile, alpha=0.3, color='red')
+    
+    # 标记Y方向剖面线上的雷达
+    for radar in radar_data:
+        # 如果雷达在剖面线附近（X坐标相近），则标记
+        if abs(radar['x'] - X[0, mid_x]) < 500:  # 500米范围内的雷达
+            ax2.axvline(x=radar['y'], color='red', linestyle='--', alpha=0.7)
+            ax2.scatter(radar['y'], radar['z'], color='red', s=80, marker='^', edgecolors='black')
+            ax2.text(radar['y'], radar['z'] + 50, f"{radar['name']}({radar['type']}型)", 
+                    color='red', fontsize=9, fontweight='bold')
+    
+    # 标记Y方向剖面线上的无人机航路点
+    if drone_path is not None:
+        # 找到在剖面线附近的无人机航路点
+        mask_y = np.abs(drone_path['x'] - X[0, mid_x]) < 500
+        if np.any(mask_y):
+            ax2.scatter(drone_path['y'][mask_y], drone_path['z'][mask_y], 
+                       color='blue', s=30, alpha=0.7, label='无人机航路点')
+    
+    ax2.set_xlabel('Y坐标 (m)')
+    ax2.set_ylabel('高程 (m)')
+    ax2.set_title(f'Y方向地形剖面 (X={X[0,mid_x]:.0f}m)')
+    ax2.grid(True, alpha=0.3)
+    ax2.legend()
+    
+    # 保存图像
+    if output_path:
+        plt.savefig(output_path, dpi=150, bbox_inches='tight')
+        print(f"地形剖面图已保存到: {output_path}")
+    
+    plt.tight_layout()
+    plt.show()
+    
+    return fig
+
+def create_hillshade_map(X, Y, Z, radar_data, drone_path, output_path=None):
+    """创建山体阴影图 - 包含雷达位置和无人机航路及探测范围"""
+    print("正在生成山体阴影图...")
+    
+    # 计算山体阴影
+    dx, dy = np.gradient(Z)
+    aspect = np.arctan2(dy, dx)
+    slope = np.pi/2. - np.arctan(np.sqrt(dx*dx + dy*dy))
+    
+    # 设置光照方向
+    azimuth = 315.0 * np.pi / 180.0  # 西北方向
+    altitude = 45.0 * np.pi / 180.0  # 45度角
+    
+    shaded = np.sin(altitude) * np.sin(slope) + \
+             np.cos(altitude) * np.cos(slope) * \
+             np.cos(azimuth - aspect)
+    
+    # 归一化到0-1范围
+    shaded = (shaded + 1) / 2
+    
+    # 创建图形
+    fig, ax = plt.subplots(figsize=(12, 9))
+    
+    # 显示山体阴影
+    im = ax.imshow(shaded, cmap='gray', 
+                  extent=[X.min(), X.max(), Y.min(), Y.max()],
+                  alpha=0.8)
+    
+    # 叠加高程颜色
+    contour = ax.contourf(X, Y, Z, levels=15, cmap='terrain', alpha=0.5)
+    
+    # 标记雷达位置和探测范围
+    for radar in radar_data:
+        radar_spec = RADAR_SPECS[radar['type']]
+        
+        # 绘制最大探测范围
+        max_range_circle = plt.Circle((radar['x'], radar['y']), radar_spec['max_range'], 
+                                     color='red', fill=False, linestyle='--', linewidth=2, 
+                                     alpha=0.7, label=f"{radar['name']}最大探测范围")
+        ax.add_patch(max_range_circle)
+        
+        # 绘制最优探测范围
+        optimal_range_circle = plt.Circle((radar['x'], radar['y']), radar_spec['optimal_range'], 
+                                         color='red', fill=False, linestyle='-', linewidth=2, 
+                                         alpha=0.9, label=f"{radar['name']}最优探测范围")
+        ax.add_patch(optimal_range_circle)
+        
+        # 标记雷达位置
+        ax.scatter(radar['x'], radar['y'], color='red', s=100, marker='^', edgecolors='black')
+        ax.text(radar['x'], radar['y'], f"{radar['name']}({radar['type']}型)", 
+               color='red', fontsize=10, fontweight='bold',
+               bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+    
+    # 绘制无人机航路
+    if drone_path is not None:
+        # 绘制航路
+        ax.plot(drone_path['x'], drone_path['y'], 'b-', linewidth=2, label='无人机航路')
+        
+        # 标记起点和终点
+        ax.scatter(drone_path['x'][0], drone_path['y'][0], color='green', s=80, marker='o', label='起点', edgecolors='black')
+        ax.scatter(drone_path['x'][-1], drone_path['y'][-1], color='orange', s=80, marker='s', label='终点', edgecolors='black')
+        
+        # 添加起点和终点标签
+        ax.text(drone_path['x'][0], drone_path['y'][0], '起点', 
+               color='green', fontsize=9, fontweight='bold',
+               bbox=dict(boxstyle="round,pad=0.2", facecolor="white", alpha=0.8))
+        ax.text(drone_path['x'][-1], drone_path['y'][-1], '终点', 
+               color='orange', fontsize=9, fontweight='bold',
+               bbox=dict(boxstyle="round,pad=0.2", facecolor="white", alpha=0.8))
+    
+    # 添加颜色条
+    plt.colorbar(contour, ax=ax, label='高程 (m)')
+    
+    # 设置标签和标题
+    ax.set_xlabel('X坐标 (m)')
+    ax.set_ylabel('Y坐标 (m)')
+    ax.set_title('山体阴影地形图与雷达部署及无人机航路')
+    ax.legend()
+    
+    # 保存图像
+    if output_path:
+        plt.savefig(output_path, dpi=150, bbox_inches='tight')
+        print(f"山体阴影图已保存到: {output_path}")
+    
+    plt.tight_layout()
+    plt.show()
+    
+    return fig
+
+def create_deployment_map(radar_data, drone_path, X, Y, Z, output_path=None):
+    """创建专门的部署图 - 包含雷达和无人机航路及探测范围"""
+    print("正在生成部署图...")
+    
+    # 创建图形
+    fig, ax = plt.subplots(figsize=(14, 10))
+    
+    # 创建等高线背景
+    contour = ax.contourf(X, Y, Z, levels=20, cmap='terrain', alpha=0.7)
+    
+    # 标记雷达位置和探测范围
+    for radar in radar_data:
+        radar_spec = RADAR_SPECS[radar['type']]
+        
+        # 绘制最大探测范围
+        max_range_circle = plt.Circle((radar['x'], radar['y']), radar_spec['max_range'], 
+                                     color='red', fill=False, linestyle='--', linewidth=2, 
+                                     alpha=0.7, label=f"{radar['name']}最大探测范围")
+        ax.add_patch(max_range_circle)
+        
+        # 绘制最优探测范围
+        optimal_range_circle = plt.Circle((radar['x'], radar['y']), radar_spec['optimal_range'], 
+                                         color='red', fill=False, linestyle='-', linewidth=2, 
+                                         alpha=0.9, label=f"{radar['name']}最优探测范围")
+        ax.add_patch(optimal_range_circle)
+        
+        # 标记雷达位置
+        ax.scatter(radar['x'], radar['y'], color='red', s=150, marker='^', 
+                  edgecolors='black', linewidth=2, zorder=5)
+        
+        # 添加雷达名称和坐标信息
+        info_text = f"{radar['name']}({radar['type']}型)\n({radar['x']:.0f}, {radar['y']:.0f})\n海拔:{radar['z']:.0f}m\n最大范围:{radar_spec['max_range']/1000:.0f}km"
+        ax.text(radar['x'], radar['y'] + 800, info_text, 
+               color='red', fontsize=9, fontweight='bold', ha='center',
+               bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.9))
+    
+    # 绘制无人机航路
+    if drone_path is not None:
+        # 绘制航路
+        ax.plot(drone_path['x'], drone_path['y'], 'b-', linewidth=3, label='无人机航路', zorder=4)
+        
+        # 标记起点和终点
+        ax.scatter(drone_path['x'][0], drone_path['y'][0], color='green', s=120, marker='o', 
+                  label='起点', edgecolors='black', zorder=5)
+        ax.scatter(drone_path['x'][-1], drone_path['y'][-1], color='orange', s=120, marker='s', 
+                  label='终点', edgecolors='black', zorder=5)
+        
+        # 添加起点和终点标签
+        ax.text(drone_path['x'][0], drone_path['y'][0] + 800, '起点', 
+               color='green', fontsize=10, fontweight='bold', ha='center',
+               bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.9))
+        ax.text(drone_path['x'][-1], drone_path['y'][-1] + 800, '终点', 
+               color='orange', fontsize=10, fontweight='bold', ha='center',
+               bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.9))
+        
+        # 计算并显示航路长度
+        dx = np.diff(drone_path['x'])
+        dy = np.diff(drone_path['y'])
+        dz = np.diff(drone_path['z'])
+        distance_segments = np.sqrt(dx**2 + dy**2 + dz**2)
+        total_distance = np.sum(distance_segments)
+        
+        # 在图上添加航路信息
+        info_text = f"航路长度: {total_distance:.0f}m\n航路点: {len(drone_path['x'])}个\n飞行时间: {drone_path['t'][-1]:.1f}s"
+        ax.text(0.02, 0.98, info_text, transform=ax.transAxes, fontsize=10,
+               bbox=dict(boxstyle="round,pad=0.5", facecolor="white", alpha=0.8),
+               verticalalignment='top')
+    
+    # 添加颜色条
+    plt.colorbar(contour, ax=ax, label='高程 (m)')
+    
+    # 设置标签和标题
+    ax.set_xlabel('X坐标 (m)')
+    ax.set_ylabel('Y坐标 (m)')
+    ax.set_title('雷达部署与无人机航路图')
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc='upper right')
+    
+    # 保存图像
+    if output_path:
+        plt.savefig(output_path, dpi=150, bbox_inches='tight')
+        print(f"部署图已保存到: {output_path}")
+    
+    plt.tight_layout()
+    plt.show()
+    
+    return fig
+
+def create_radar_coverage_map(radar_data, drone_path, X, Y, Z, output_path=None):
+    """创建雷达覆盖范围分析图"""
+    print("正在生成雷达覆盖范围分析图...")
+    
+    # 创建图形
+    fig, ax = plt.subplots(figsize=(14, 10))
+    
+    # 创建等高线背景
+    contour = ax.contourf(X, Y, Z, levels=20, cmap='terrain', alpha=0.6)
+    
+    # 绘制雷达探测范围
+    colors = ['red', 'blue', 'green', 'purple', 'orange', 'brown']
+    
+    for i, radar in enumerate(radar_data):
+        radar_spec = RADAR_SPECS[radar['type']]
+        color = colors[i % len(colors)]
+        
+        # 绘制最大探测范围
+        max_range_circle = plt.Circle((radar['x'], radar['y']), radar_spec['max_range'], 
+                                     color=color, fill=True, alpha=0.2, 
+                                     label=f"{radar['name']}最大探测范围")
+        ax.add_patch(max_range_circle)
+        
+        # 绘制最优探测范围
+        optimal_range_circle = plt.Circle((radar['x'], radar['y']), radar_spec['optimal_range'], 
+                                         color=color, fill=True, alpha=0.4, 
+                                         label=f"{radar['name']}最优探测范围")
+        ax.add_patch(optimal_range_circle)
+        
+        # 标记雷达位置
+        ax.scatter(radar['x'], radar['y'], color=color, s=150, marker='^', 
+                  edgecolors='black', linewidth=2, zorder=5)
+        
+        # 添加雷达信息
+        info_text = f"{radar['name']}({radar['type']}型)\n最大:{radar_spec['max_range']/1000:.0f}km\n最优:{radar_spec['optimal_range']/1000:.0f}km"
+        ax.text(radar['x'], radar['y'] + 1000, info_text, 
+               color=color, fontsize=9, fontweight='bold', ha='center',
+               bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.9))
+    
+    # 绘制无人机航路
+    if drone_path is not None:
+        # 绘制航路
+        ax.plot(drone_path['x'], drone_path['y'], 'k-', linewidth=3, label='无人机航路', zorder=4)
+        
+        # 标记起点和终点
+        ax.scatter(drone_path['x'][0], drone_path['y'][0], color='green', s=120, marker='o', 
+                  label='起点', edgecolors='black', zorder=5)
+        ax.scatter(drone_path['x'][-1], drone_path['y'][-1], color='orange', s=120, marker='s', 
+                  label='终点', edgecolors='black', zorder=5)
+        
+        # 分析航路在雷达覆盖范围内的部分
+        for i, radar in enumerate(radar_data):
+            radar_spec = RADAR_SPECS[radar['type']]
+            color = colors[i % len(colors)]
+            
+            # 计算每个航路点到雷达的距离
+            distances = np.sqrt((drone_path['x'] - radar['x'])**2 + (drone_path['y'] - radar['y'])**2)
+            
+            # 标记在最大探测范围内的航路点
+            in_max_range = distances <= radar_spec['max_range']
+            if np.any(in_max_range):
+                ax.scatter(drone_path['x'][in_max_range], drone_path['y'][in_max_range], 
+                          color=color, s=20, alpha=0.7, label=f"{radar['name']}探测范围内")
+            
+            # 标记在最优探测范围内的航路点
+            in_optimal_range = distances <= radar_spec['optimal_range']
+            if np.any(in_optimal_range):
+                ax.scatter(drone_path['x'][in_optimal_range], drone_path['y'][in_optimal_range], 
+                          color=color, s=30, alpha=0.9, marker='*', label=f"{radar['name']}最优探测范围内")
+    
+    # 添加颜色条
+    plt.colorbar(contour, ax=ax, label='高程 (m)')
+    
+    # 设置标签和标题
+    ax.set_xlabel('X坐标 (m)')
+    ax.set_ylabel('Y坐标 (m)')
+    ax.set_title('雷达覆盖范围分析与无人机航路')
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc='upper right')
+    
+    # 保存图像
+    if output_path:
+        plt.savefig(output_path, dpi=150, bbox_inches='tight')
+        print(f"雷达覆盖范围分析图已保存到: {output_path}")
+    
+    plt.tight_layout()
+    plt.show()
+    
+    return fig
+
+def analyze_terrain_statistics(Z):
+    """分析地形统计数据"""
+    print("\n=== 地形数据统计 ===")
+    print(f"数据点数量: {Z.size}")
+    print(f"高程范围: {Z.min():.1f} - {Z.max():.1f} m")
+    print(f"平均高程: {Z.mean():.2f} m")
+    print(f"高程标准差: {Z.std():.2f} m")
+    print(f"地形起伏度 (最大高差): {Z.max() - Z.min():.1f} m")
+
+def analyze_radar_statistics(radar_data):
+    """分析雷达部署统计数据"""
+    print("\n=== 雷达部署统计 ===")
+    print(f"雷达数量: {len(radar_data)}")
+    
+    # 按类型统计
+    type_count = {}
+    for radar in radar_data:
+        if radar['type'] not in type_count:
+            type_count[radar['type']] = 0
+        type_count[radar['type']] += 1
+    
+    for radar_type, count in type_count.items():
+        print(f"  {radar_type}型雷达: {count}个")
+    
+    # 计算雷达间的平均距离
+    distances = []
+    for i in range(len(radar_data)):
+        for j in range(i+1, len(radar_data)):
+            dist = np.sqrt((radar_data[i]['x'] - radar_data[j]['x'])**2 + 
+                          (radar_data[i]['y'] - radar_data[j]['y'])**2)
+            distances.append(dist)
+    
+    if distances:
+        print(f"雷达间平均距离: {np.mean(distances):.0f} m")
+        print(f"雷达间最小距离: {np.min(distances):.0f} m")
+        print(f"雷达间最大距离: {np.max(distances):.0f} m")
+    
+    # 雷达海拔统计
+    radar_heights = [radar['z'] for radar in radar_data]
+    print(f"雷达平均海拔: {np.mean(radar_heights):.1f} m")
+    print(f"雷达最低海拔: {np.min(radar_heights):.1f} m")
+    print(f"雷达最高海拔: {np.max(radar_heights):.1f} m")
+    
+    # 雷达探测范围统计
+    for radar in radar_data:
+        radar_spec = RADAR_SPECS[radar['type']]
+        print(f"{radar['name']}({radar['type']}型): 最大探测范围{radar_spec['max_range']/1000:.0f}km, 最优探测范围{radar_spec['optimal_range']/1000:.0f}km")
+
+def analyze_drone_statistics(drone_path):
+    """分析无人机航路统计数据"""
+    if drone_path is None:
+        return
+    
+    print("\n=== 无人机航路统计 ===")
+    print(f"航路点数量: {len(drone_path['x'])}")
+    print(f"飞行总时间: {drone_path['t'][-1]:.1f} s")
+    print(f"X坐标范围: {drone_path['x'].min():.0f} - {drone_path['x'].max():.0f} m")
+    print(f"Y坐标范围: {drone_path['y'].min():.0f} - {drone_path['y'].max():.0f} m")
+    print(f"高度范围: {drone_path['z'].min():.0f} - {drone_path['z'].max():.0f} m")
+    
+    # 计算总飞行距离
+    dx = np.diff(drone_path['x'])
+    dy = np.diff(drone_path['y'])
+    dz = np.diff(drone_path['z'])
+    distance_segments = np.sqrt(dx**2 + dy**2 + dz**2)
+    total_distance = np.sum(distance_segments)
+    print(f"总飞行距离: {total_distance:.0f} m")
+    
+    # 速度统计
+    speed_total = np.sqrt(drone_path['vx']**2 + drone_path['vy']**2 + drone_path['vz']**2)
+    print(f"平均速度: {speed_total.mean():.2f} m/s")
+    print(f"最大速度: {speed_total.max():.2f} m/s")
+    print(f"最小速度: {speed_total.min():.2f} m/s")
+
+def analyze_drone_radar_coverage(drone_path, radar_data):
+    """分析无人机航路在雷达覆盖范围内的情况"""
+    if drone_path is None:
+        return
+    
+    print("\n=== 无人机航路雷达覆盖分析 ===")
+    
+    for radar in radar_data:
+        radar_spec = RADAR_SPECS[radar['type']]
+        
+        # 计算每个航路点到雷达的距离
+        distances = np.sqrt((drone_path['x'] - radar['x'])**2 + (drone_path['y'] - radar['y'])**2)
+        
+        # 统计在探测范围内的航路点
+        in_max_range = np.sum(distances <= radar_spec['max_range'])
+        in_optimal_range = np.sum(distances <= radar_spec['optimal_range'])
+        
+        max_range_percent = in_max_range / len(distances) * 100
+        optimal_range_percent = in_optimal_range / len(distances) * 100
+        
+        print(f"{radar['name']}({radar['type']}型):")
+        print(f"  最大探测范围内航路点: {in_max_range}/{len(distances)} ({max_range_percent:.1f}%)")
+        print(f"  最优探测范围内航路点: {in_optimal_range}/{len(distances)} ({optimal_range_percent:.1f}%)")
+        
+        # 找到第一个进入探测范围的点和最后一个离开探测范围的点
+        in_range_indices = np.where(distances <= radar_spec['max_range'])[0]
+        if len(in_range_indices) > 0:
+            first_entry = in_range_indices[0]
+            last_exit = in_range_indices[-1]
+            print(f"  进入探测范围时间: {drone_path['t'][first_entry]:.1f}s")
+            print(f"  离开探测范围时间: {drone_path['t'][last_exit]:.1f}s")
+            print(f"  在探测范围内时间: {drone_path['t'][last_exit] - drone_path['t'][first_entry]:.1f}s")
+
+def main():
+    # 文件路径
+    radar_file_path = r"C:\Users\16215\Desktop\竞赛\C\A雷达坐标.xlsx"
+    drone_file_path = r"C:\Users\16215\Desktop\竞赛\C\附件1：给定蓝方航路.xlsx"
+    terrain_file_path = r"C:\Users\16215\Desktop\竞赛\C\附件2：三维地形.csv"
+    
+    # 检查文件是否存在
+    for file_path in [radar_file_path, drone_file_path, terrain_file_path]:
+        if not os.path.exists(file_path):
+            print(f"错误: 文件不存在 - {file_path}")
+            return
+    
+    # 设置输出目录
+    output_dir = r"C:\Users\16215\Desktop\竞赛\C"
+    
+    # 读取雷达数据
+    radar_data = read_radar_data(radar_file_path)
+    
+    # 读取无人机航路数据
+    drone_path = read_drone_path(drone_file_path, downsample_factor=10)
+    
+    # 读取地形数据 - 调整降采样因子以控制性能
+    downsample_factor = 20  # 每20个点取1个点
+    
+    X, Y, Z, x_flat, y_flat, z_flat, grid_spacing = read_terrain_grid_data(
+        terrain_file_path, downsample_factor)
+    
+    if X is None:
+        print("无法读取地形数据，程序终止")
+        return
+    
+    # 计算雷达位置的海拔高度
+    calculate_radar_elevation(radar_data, x_flat, y_flat, z_flat)
+    
+    # 分析统计数据
+    analyze_terrain_statistics(Z)
+    analyze_radar_statistics(radar_data)
+    analyze_drone_statistics(drone_path)
+    analyze_drone_radar_coverage(drone_path, radar_data)
+    
+    # 生成各种地形图
+    print("\n开始生成地形图...")
+    
+    # 1. 3D地形图
+    output_3d = os.path.join(output_dir, "3D地形图_雷达部署_无人机航路.png")
+    create_simple_3d_terrain(X, Y, Z, radar_data, drone_path, output_3d)
+    
+    # 2. 2D等高线图
+    output_2d = os.path.join(output_dir, "2D等高线地形图_雷达部署_无人机航路.png")
+    create_2d_contour_map(X, Y, Z, radar_data, drone_path, output_2d)
+    
+    # 3. 地形剖面图
+    output_profile = os.path.join(output_dir, "地形剖面图_雷达部署_无人机航路.png")
+    create_terrain_profile(X, Y, Z, radar_data, drone_path, output_profile)
+    
+    # 4. 山体阴影图
+    output_hillshade = os.path.join(output_dir, "山体阴影地形图_雷达部署_无人机航路.png")
+    create_hillshade_map(X, Y, Z, radar_data, drone_path, output_hillshade)
+    
+    # 5. 专门的部署图
+    output_deployment = os.path.join(output_dir, "雷达部署与无人机航路图.png")
+    create_deployment_map(radar_data, drone_path, X, Y, Z, output_deployment)
+    
+    # 6. 雷达覆盖范围分析图
+    output_coverage = os.path.join(output_dir, "雷达覆盖范围分析图.png")
+    create_radar_coverage_map(radar_data, drone_path, X, Y, Z, output_coverage)
+    
+    print("\n所有地形图生成完成！")
+
+if __name__ == "__main__":
+    main()
